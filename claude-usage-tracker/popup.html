@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header>
+    <div class="title-row">
+      <img src="icons/icon48.png" alt="" width="20" height="20" />
+      <h1>Claude Usage</h1>
+      <span id="plan-badge" class="badge hidden"></span>
+      <button id="refresh" title="Refresh now">&#x21bb;</button>
+    </div>
+    <div id="org-row" class="org-row hidden">
+      <select id="org-select"></select>
+    </div>
+  </header>
+
+  <main id="content">
+    <div id="loading" class="state-msg">Loading your usage&hellip;</div>
+
+    <div id="error" class="state-msg error hidden">
+      <p id="error-text"></p>
+      <a id="login-link" class="hidden" href="https://claude.ai" target="_blank">Open claude.ai to log in &rarr;</a>
+    </div>
+
+    <div id="limits"></div>
+
+    <div id="free-panel" class="hidden">
+      <div class="limit">
+        <div class="limit-head">
+          <span class="limit-label">Messages this 5-hour window</span>
+          <span id="free-count" class="limit-pct"></span>
+        </div>
+        <div class="bar"><div id="free-bar" class="bar-fill"></div></div>
+        <div id="free-reset" class="limit-reset"></div>
+      </div>
+      <p class="note">
+        Message count is exact (read from your account, including phone
+        messages). The free plan's <em>cap</em> varies with demand &mdash; adjust
+        &ldquo;assumed cap&rdquo; below to match your experience.
+      </p>
+    </div>
+
+    <div id="updated" class="updated hidden"></div>
+  </main>
+
+  <footer>
+    <button id="settings-toggle">&#9881; Settings</button>
+    <div id="settings" class="hidden">
+      <label>
+        Toolbar icon shows
+        <select id="badge-mode">
+          <option value="both">Both — session on top, weekly below</option>
+          <option value="session">Session (5-hour) only</option>
+          <option value="weekly">Weekly only</option>
+        </select>
+        <span class="hint" id="badge-hint"></span>
+      </label>
+      <label>
+        Warn me at
+        <span id="threshold-value"></span>%
+        <input type="range" id="threshold" min="50" max="95" step="5" />
+      </label>
+      <label>
+        Free plan assumed cap
+        <input type="number" id="free-cap" min="1" max="500" />
+      </label>
+      <label>
+        Check every
+        <select id="poll-minutes">
+          <option value="5">5 min</option>
+          <option value="10">10 min</option>
+          <option value="15">15 min</option>
+          <option value="30">30 min</option>
+        </select>
+      </label>
+      <label>
+        Organization ID (optional override)
+        <input type="text" id="org-id" placeholder="auto-detected" spellcheck="false" />
+      </label>
+    </div>
+  </footer>
+
+  <script src="api.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>
