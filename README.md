@@ -66,9 +66,16 @@ This extension isn't on the Chrome Web Store — load it manually:
 5. Make sure you're logged in to [claude.ai](https://claude.ai) in the same browser profile
 6. Click the extension icon — your usage appears. **Pin it** for the always-visible badge.
 
+
+
+
+
 ```
 git clone https://github.com/zaclm/claude-usage-tracker.git
 ```
+https://github.com/user-attachments/assets/97c6de5a-133f-41d3-a18c-b964b598960f
+
+
 
 ## Settings
 
