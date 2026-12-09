@@ -14,11 +14,35 @@ const DEFAULT_SETTINGS = {
   badgeMode: "both"   // "both" | "session" | "weekly" — what the icon shows
 };
 
+// Allowed values for settings. Anything else read from storage is discarded,
+// so a corrupted or tampered settings object can never reach a request URL,
+// the alarm scheduler, or the notification logic.
+const POLL_CHOICES = [5, 10, 15, 30];
+const BADGE_MODES = ["both", "session", "weekly"];
+
+// claude.ai organization and conversation IDs are UUIDs. Anything that ends up
+// inside a request path must match this exactly — otherwise a crafted value
+// (e.g. "x/../../other/endpoint?y=") could point our cookie-authenticated
+// requests at a different claude.ai endpoint.
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isUuid(value) {
+  return typeof value === "string" && UUID_RE.test(value);
+}
+
 class ApiError extends Error {
   constructor(code, message) {
     super(message);
-    this.code = code; // "auth" | "http" | "network"
+    this.code = code; // "auth" | "http" | "network" | "bad_id"
   }
+}
+
+// Build "/api/organizations/<orgId><rest>" only from a validated UUID.
+function orgPath(orgId, rest) {
+  if (!isUuid(orgId)) {
+    throw new ApiError("bad_id", "Invalid organization ID — it should look like xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx.");
+  }
+  return `/api/organizations/${encodeURIComponent(orgId)}${rest}`;
 }
 
 async function apiGet(path) {
@@ -27,10 +51,22 @@ async function apiGet(path) {
     res = await fetch(CLAUDE_BASE + path, {
       method: "GET",
       credentials: "include",
+      cache: "no-store",
+      referrerPolicy: "no-referrer",
       headers: { Accept: "application/json" }
     });
   } catch (e) {
     throw new ApiError("network", "Could not reach claude.ai");
+  }
+  // Only ever trust a response that actually came from claude.ai.
+  let finalOrigin = "";
+  try {
+    finalOrigin = new URL(res.url).origin;
+  } catch {
+    /* empty url — treated as foreign below */
+  }
+  if (finalOrigin !== CLAUDE_BASE) {
+    throw new ApiError("auth", "Not logged in to claude.ai");
   }
   if (res.status === 401 || res.status === 403) {
     throw new ApiError("auth", "Not logged in to claude.ai");
@@ -38,16 +74,27 @@ async function apiGet(path) {
   if (!res.ok) {
     throw new ApiError("http", "claude.ai returned HTTP " + res.status);
   }
-  return res.json();
+  // A login/challenge page comes back as HTML. Don't surface raw parser
+  // errors (which quote part of the page) — report a clean message instead.
+  try {
+    return await res.json();
+  } catch {
+    throw new ApiError(
+      res.redirected ? "auth" : "http",
+      res.redirected ? "Not logged in to claude.ai" : "Unexpected response from claude.ai"
+    );
+  }
 }
 
 async function fetchOrganizations() {
   const data = await apiGet("/api/organizations");
-  return Array.isArray(data) ? data : [];
+  if (!Array.isArray(data)) return [];
+  // Drop anything that isn't a well-formed org object with a UUID.
+  return data.filter((o) => o && typeof o === "object" && isUuid(o.uuid));
 }
 
 async function fetchUsage(orgId) {
-  return apiGet(`/api/organizations/${orgId}/usage`);
+  return apiGet(orgPath(orgId, "/usage"));
 }
 
 function detectPlan(org) {
@@ -110,11 +157,10 @@ const FREE_LOOKBACK_MS = 26 * 60 * 60 * 1000; // scan the last ~26h of activity
 const FREE_MAX_CONVERSATIONS = 15;
 
 async function computeFreeUsage(orgId) {
-  const list = await apiGet(
-    `/api/organizations/${orgId}/chat_conversations?limit=50&offset=0`
-  );
+  const list = await apiGet(orgPath(orgId, "/chat_conversations?limit=50&offset=0"));
   const cutoff = Date.now() - FREE_LOOKBACK_MS;
   const recent = (Array.isArray(list) ? list : [])
+    .filter((c) => c && isUuid(c.uuid))
     .filter((c) => c.updated_at && Date.parse(c.updated_at) >= cutoff)
     .sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at))
     .slice(0, FREE_MAX_CONVERSATIONS);
@@ -122,10 +168,16 @@ async function computeFreeUsage(orgId) {
   const humanTimestamps = [];
   for (const conv of recent) {
     try {
+      // Only message timestamps are read from this response; the message text
+      // is never stored, logged, or sent anywhere.
       const detail = await apiGet(
-        `/api/organizations/${orgId}/chat_conversations/${conv.uuid}?tree=True&rendering_mode=messages`
+        orgPath(
+          orgId,
+          `/chat_conversations/${encodeURIComponent(conv.uuid)}?tree=True&rendering_mode=messages`
+        )
       );
-      for (const msg of detail.chat_messages || []) {
+      const messages = detail && Array.isArray(detail.chat_messages) ? detail.chat_messages : [];
+      for (const msg of messages) {
         if (msg.sender === "human" && msg.created_at) {
           const t = Date.parse(msg.created_at);
           if (!Number.isNaN(t) && t >= cutoff) humanTimestamps.push(t);
@@ -201,16 +253,50 @@ function deriveGauges(snapshot, settings) {
 // caches it in chrome.storage.local so the popup can render instantly.
 // ---------------------------------------------------------------------------
 
+function clamp(n, min, max) {
+  return Math.min(max, Math.max(min, n));
+}
+
+// Whitelist + clamp every setting. Unknown keys are dropped; bad values fall
+// back to the default instead of propagating NaN or attacker-shaped strings.
+function sanitizeSettings(raw) {
+  const out = { ...DEFAULT_SETTINGS };
+  if (!raw || typeof raw !== "object") return out;
+
+  if (typeof raw.orgId === "string") {
+    const id = raw.orgId.trim();
+    if (id === "" || isUuid(id)) out.orgId = id;
+  }
+  const threshold = Number(raw.threshold);
+  if (Number.isFinite(threshold)) out.threshold = clamp(Math.round(threshold), 50, 95);
+
+  const freeCap = Number(raw.freeCap);
+  if (Number.isFinite(freeCap)) out.freeCap = clamp(Math.round(freeCap), 1, 500);
+
+  const poll = Number(raw.pollMinutes);
+  if (POLL_CHOICES.includes(poll)) out.pollMinutes = poll;
+
+  if (BADGE_MODES.includes(raw.badgeMode)) out.badgeMode = raw.badgeMode;
+  return out;
+}
+
 async function getSettings() {
   const { settings } = await chrome.storage.local.get("settings");
-  return { ...DEFAULT_SETTINGS, ...(settings || {}) };
+  return sanitizeSettings(settings);
 }
 
 async function saveSettings(patch) {
   const current = await getSettings();
-  const next = { ...current, ...patch };
+  const next = sanitizeSettings({ ...current, ...patch });
   await chrome.storage.local.set({ settings: next });
   return next;
+}
+
+// Only our own ApiError messages are shown to the user; anything else (an
+// unexpected exception) gets a generic message rather than internal details.
+function errorInfo(e) {
+  if (e instanceof ApiError) return { code: e.code, message: e.message };
+  return { code: "unknown", message: "Something went wrong. Try refreshing." };
 }
 
 async function refreshSnapshot() {
@@ -265,11 +351,11 @@ async function refreshSnapshot() {
         snapshot.free = await computeFreeUsage(org.uuid);
       } catch (e) {
         if (e.code === "auth") throw e;
-        snapshot.error = { code: e.code || "unknown", message: e.message };
+        snapshot.error = errorInfo(e);
       }
     }
   } catch (e) {
-    snapshot.error = { code: e.code || "unknown", message: e.message };
+    snapshot.error = errorInfo(e);
   }
 
   await chrome.storage.local.set({ snapshot });

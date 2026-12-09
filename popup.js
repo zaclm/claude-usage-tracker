@@ -225,7 +225,19 @@ async function initSettingsUI() {
   });
 
   $("org-id").addEventListener("change", async () => {
-    await saveSettings({ orgId: $("org-id").value.trim() });
+    const input = $("org-id");
+    const value = input.value.trim();
+    // Must be empty (auto-detect) or a UUID; anything else is refused so it
+    // can never be spliced into a request URL.
+    if (value !== "" && !isUuid(value)) {
+      input.setCustomValidity(
+        "That doesn't look like an organization ID (expected xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx)."
+      );
+      input.reportValidity();
+      return;
+    }
+    input.setCustomValidity("");
+    await saveSettings({ orgId: value });
     refresh();
   });
 }
