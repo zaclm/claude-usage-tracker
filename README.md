@@ -94,6 +94,10 @@ Team accounts with multiple organizations get a dropdown at the top of the popup
 - All data stays in your browser (`chrome.storage.local`).
 - Nothing is sent anywhere except requests to **claude.ai itself**.
 - No analytics, no telemetry, no third-party servers, no account required.
+- On the **Free plan only** (when claude.ai doesn't return usage percentages), the extension
+  opens your ~15 most recent conversations to count *your* messages in the current 5-hour
+  window. Only the message **timestamps** are used; message text is never stored, logged,
+  or sent anywhere.
 
 ## Notes & limitations
 

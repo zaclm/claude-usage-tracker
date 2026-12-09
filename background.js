@@ -14,29 +14,77 @@ async function scheduleAlarm() {
   await chrome.alarms.clear(ALARM_NAME);
   chrome.alarms.create(ALARM_NAME, {
     delayInMinutes: 0.1,
-    periodInMinutes: Math.max(2, Number(settings.pollMinutes) || 10)
+    periodInMinutes: Math.max(5, Number(settings.pollMinutes) || 10)
   });
 }
 
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === ALARM_NAME) poll();
+  if (alarm.name === ALARM_NAME) poll().catch(() => {});
 });
 
+// Only our own extension pages (the popup) may drive the worker. Web pages
+// can't reach this listener today (no content scripts, no
+// externally_connectable), but checking the sender keeps it that way if
+// either is ever added.
+function isTrustedSender(sender) {
+  if (!sender || sender.id !== chrome.runtime.id) return false;
+  // Content scripts report the web page's URL here; extension pages report
+  // chrome-extension://<our id>/..., so this rejects anything page-hosted.
+  const extOrigin = chrome.runtime.getURL("");
+  return typeof sender.url === "string" && sender.url.startsWith(extOrigin);
+}
+
 // The popup asks us to refresh immediately (e.g. after settings change).
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-  if (msg && msg.type === "refresh") {
-    poll().then((snap) => sendResponse(snap));
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (!isTrustedSender(sender) || !msg || typeof msg.type !== "string") return;
+  if (msg.type === "refresh") {
+    poll()
+      .then((snap) => sendResponse(snap))
+      .catch(() => sendResponse(null));
     return true; // async response
   }
-  if (msg && msg.type === "reschedule") {
-    scheduleAlarm().then(() => sendResponse(true));
+  if (msg.type === "reschedule") {
+    scheduleAlarm()
+      .then(() => sendResponse(true))
+      .catch(() => sendResponse(false));
     return true;
   }
 });
 
-async function poll() {
-  const snapshot = await refreshSnapshot();
+// Never run two polls at once, and don't re-hit claude.ai within a few
+// seconds of the last fetch. Without this, rapid refresh clicks or settings
+// changes each fired a full round of requests (up to ~17 on the Free path),
+// which can get the account rate-limited, and concurrent polls raced on the
+// stored notification state (duplicate warnings).
+const MIN_FETCH_GAP_MS = 10 * 1000;
+let pollInFlight = null;
+let lastFetchAt = 0;
+
+function poll() {
+  if (!pollInFlight) {
+    pollInFlight = doPoll().finally(() => {
+      pollInFlight = null;
+    });
+  }
+  return pollInFlight;
+}
+
+async function doPoll() {
   const settings = await getSettings();
+  let snapshot = null;
+
+  if (Date.now() - lastFetchAt < MIN_FETCH_GAP_MS) {
+    const cached = (await chrome.storage.local.get("snapshot")).snapshot;
+    // Reuse the cache only if it is for the org currently selected.
+    if (cached && (!settings.orgId || (cached.org && cached.org.uuid === settings.orgId))) {
+      snapshot = cached;
+    }
+  }
+  if (!snapshot) {
+    snapshot = await refreshSnapshot();
+    lastFetchAt = Date.now();
+  }
+
   await updateActionUI(snapshot, settings);
   await maybeNotify(snapshot, settings);
   return snapshot;
@@ -271,7 +319,7 @@ async function maybeNotify(snapshot, settings) {
   const { notified = {} } = await chrome.storage.local.get("notified");
   const entries = [];
 
-  for (const limit of snapshot.limits) {
+  for (const limit of snapshot.limits || []) {
     entries.push({
       id: `${limit.key}:${limit.resetsAt || "none"}`,
       label: limit.label,
